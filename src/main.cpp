@@ -107,18 +107,22 @@ static constexpr long kFingerIrThreshold = 50000; // Based on this module's obse
 static constexpr uint32_t kPulseWindowMs = 15000;
 static constexpr uint32_t kFingerLossTimeoutMs = 1500;
 static constexpr int kMinimumValidBpmSamples = 3;
-// Five-step handheld movement verification.
+// Five deliberate handheld movement strokes, intended to represent roughly
+// a 1.5 ft (0.457 m) hand movement per step. IMUs cannot measure that distance
+// reliably by double integration, so count one complete motion burst + settle.
 static constexpr uint32_t kMpuSampleIntervalMs = 20;       // 50 Hz
 static constexpr uint8_t kRequiredSteps = 5;
-static constexpr uint32_t kStepMinIntervalMs = 300;
-static constexpr uint32_t kStepMaxIntervalMs = 1200;
-static constexpr uint32_t kStepGapTimeoutMs = 1600;
-static constexpr float kStepPeakThreshold = 1.10f;         // m/s^2 activity score
-static constexpr float kStepPeakProminence = 0.45f;
-static constexpr float kStepCadenceTolerance = 0.35f;
-static constexpr float kGyroContribution = 0.15f;
-static constexpr float kGravityFilterAlpha = 0.02f;
-static constexpr float kActivityFilterAlpha = 0.35f;
+static constexpr uint32_t kStepMinIntervalMs = 350;
+static constexpr uint32_t kStepMaxIntervalMs = 2000;
+static constexpr uint32_t kStepGapTimeoutMs = 2300;
+static constexpr uint32_t kStepMinMotionMs = 100;
+static constexpr uint32_t kStepSettleMs = 140;
+static constexpr float kStepStartThreshold = 1.25f;
+static constexpr float kStepEndThreshold = 0.55f;
+static constexpr float kStepPeakThreshold = 1.55f;
+static constexpr float kGyroContribution = 0.10f;
+static constexpr float kGravityFilterAlpha = 0.015f;
+static constexpr float kActivityFilterAlpha = 0.22f;
 static constexpr uint32_t kDoneScreenMs = 12000;
 
 static bool pulseWindowActive = false;
@@ -136,13 +140,15 @@ static uint32_t lastMpuSampleMs = 0;
 static uint32_t lastActivityDisplayMs = 0;
 static uint32_t lastStepPeakMs = 0;
 static uint32_t previousStepIntervalMs = 0;
+static uint32_t motionBurstStartMs = 0;
+static uint32_t belowEndThresholdSinceMs = 0;
 static uint8_t completedSteps = 0;
 static float gravityMagnitudeEstimate = 9.80665f;
 static float filteredActivitySignal = 0.0f;
 static float latestDynamicAcceleration = 0.0f;
 static float latestGyroMagnitude = 0.0f;
-static float localPeakValue = 0.0f;
-static uint32_t localPeakMs = 0;
+static float motionBurstPeak = 0.0f;
+static bool motionBurstActive = false;
 static bool gravityEstimateReady = false;
 
 // ------------------------- STATE MACHINE -------------------------
@@ -248,15 +254,17 @@ static void enterState(SystemState nextState) {
             lastActivityDisplayMs = 0;
             lastStepPeakMs = 0;
             previousStepIntervalMs = 0;
+            motionBurstStartMs = 0;
+            belowEndThresholdSinceMs = 0;
             completedSteps = 0;
             gravityMagnitudeEstimate = 9.80665f;
             filteredActivitySignal = 0.0f;
             latestDynamicAcceleration = 0.0f;
             latestGyroMagnitude = 0.0f;
-            localPeakValue = 0.0f;
-            localPeakMs = 0;
+            motionBurstPeak = 0.0f;
+            motionBurstActive = false;
             gravityEstimateReady = false;
-            showScreen("STEP VERIFICATION", "Hold device securely", "Walk 5 steps", "with device in hand");
+            showScreen("STEP VERIFICATION", "Move device ~1.5 ft", "Pause briefly", "Repeat 5 times");
             break;
 
         case ROUTINE_COMPLETE: {
@@ -638,39 +646,59 @@ static void resetStepSequence(const char *reason) {
     completedSteps = 0;
     lastStepPeakMs = 0;
     previousStepIntervalMs = 0;
-    localPeakValue = 0.0f;
-    localPeakMs = 0;
+    motionBurstStartMs = 0;
+    belowEndThresholdSinceMs = 0;
+    motionBurstPeak = 0.0f;
+    motionBurstActive = false;
 }
 
-static void registerStepPeak(uint32_t peakMs) {
-    if (lastStepPeakMs == 0) {
-        completedSteps = 1;
-        lastStepPeakMs = peakMs;
-        Serial.printf("[MPU] 1/%u step done (cadence candidate)\\n", kRequiredSteps);
+static void registerCompletedStep(uint32_t stepTimeMs, uint32_t burstDurationMs) {
+    if (burstDurationMs < kStepMinMotionMs || motionBurstPeak < kStepPeakThreshold) {
+        Serial.printf("[MPU] Movement ignored: too short/weak (duration=%lu ms peak=%.2f)\\n",
+                      (unsigned long)burstDurationMs, motionBurstPeak);
         return;
     }
 
-    const uint32_t interval = peakMs - lastStepPeakMs;
-    const bool intervalValid = interval >= kStepMinIntervalMs && interval <= kStepMaxIntervalMs;
-    const bool cadenceConsistent = previousStepIntervalMs == 0 ||
-        fabsf((float)interval - (float)previousStepIntervalMs) <=
-        (float)previousStepIntervalMs * kStepCadenceTolerance;
+    if (lastStepPeakMs != 0) {
+        const uint32_t interval = stepTimeMs - lastStepPeakMs;
+        if (interval < kStepMinIntervalMs || interval > kStepMaxIntervalMs) {
+            Serial.printf("[MPU] Step rejected: interval %lu ms outside %lu-%lu ms\\n",
+                          (unsigned long)interval,
+                          (unsigned long)kStepMinIntervalMs,
+                          (unsigned long)kStepMaxIntervalMs);
+            // Treat this completed movement as a fresh first candidate.
+            completedSteps = 1;
+            previousStepIntervalMs = 0;
+            lastStepPeakMs = stepTimeMs;
+            Serial.printf("[MPU] 1/%u step done (new sequence)\\n", kRequiredSteps);
+            return;
+        }
 
-    if (!intervalValid || !cadenceConsistent) {
-        Serial.printf("[MPU] cadence rejected (%lu ms); restarting at step 1\\n",
-                      (unsigned long)interval);
-        completedSteps = 1;
+        // Allow natural variation in hand movement speed; reject only highly
+        // irregular timing rather than demanding metronomic cadence.
+        if (previousStepIntervalMs != 0) {
+            const float variation = fabsf((float)interval - previousStepIntervalMs) /
+                                    (float)previousStepIntervalMs;
+            if (variation > 0.60f) {
+                Serial.printf("[MPU] Step cadence inconsistent (%.0f%%); restarting\\n",
+                              variation * 100.0f);
+                completedSteps = 1;
+                previousStepIntervalMs = 0;
+                lastStepPeakMs = stepTimeMs;
+                Serial.printf("[MPU] 1/%u step done (new sequence)\\n", kRequiredSteps);
+                return;
+            }
+        }
+        previousStepIntervalMs = interval;
+    } else {
         previousStepIntervalMs = 0;
-        lastStepPeakMs = peakMs;
-        Serial.printf("[MPU] 1/%u step done (new candidate)\\n", kRequiredSteps);
-        return;
     }
 
-    previousStepIntervalMs = interval;
-    lastStepPeakMs = peakMs;
+    lastStepPeakMs = stepTimeMs;
     if (completedSteps < kRequiredSteps) ++completedSteps;
-    Serial.printf("[MPU] %u/%u step done (interval=%lu ms)\\n",
-                  completedSteps, kRequiredSteps, (unsigned long)interval);
+    Serial.printf("[MPU] %u/%u step done | burst=%lu ms peak=%.2f\\n",
+                  completedSteps, kRequiredSteps,
+                  (unsigned long)burstDurationMs, motionBurstPeak);
 }
 
 static void pollMpu6050() {
@@ -721,31 +749,48 @@ static void pollMpu6050() {
     filteredActivitySignal += kActivityFilterAlpha *
                               (activitySignal - filteredActivitySignal);
 
-    // Track each local maximum and confirm it only after a meaningful fall.
-    // This avoids the previous detector's fixed reset threshold getting stuck.
-    if (filteredActivitySignal > localPeakValue) {
-        localPeakValue = filteredActivitySignal;
-        localPeakMs = now;
-    } else if (localPeakMs != 0 &&
-               localPeakValue >= kStepPeakThreshold &&
-               localPeakValue - filteredActivitySignal >= kStepPeakProminence) {
-        const uint32_t peakTime = localPeakMs;
-        registerStepPeak(peakTime);
-        localPeakValue = filteredActivitySignal;
-        localPeakMs = now;
-    } else if (localPeakMs == 0) {
-        localPeakValue = filteredActivitySignal;
-        localPeakMs = now;
+    // One step is one deliberate movement burst followed by a short settled
+    // period. This prevents every small local fluctuation from becoming a step.
+    if (!motionBurstActive) {
+        if (filteredActivitySignal >= kStepStartThreshold) {
+            motionBurstActive = true;
+            motionBurstStartMs = now;
+            motionBurstPeak = filteredActivitySignal;
+            belowEndThresholdSinceMs = 0;
+        }
+    } else {
+        if (filteredActivitySignal > motionBurstPeak)
+            motionBurstPeak = filteredActivitySignal;
+
+        if (filteredActivitySignal <= kStepEndThreshold) {
+            if (belowEndThresholdSinceMs == 0) belowEndThresholdSinceMs = now;
+
+            if (now - belowEndThresholdSinceMs >= kStepSettleMs) {
+                const uint32_t burstDuration = belowEndThresholdSinceMs - motionBurstStartMs;
+                const uint32_t stepTime = motionBurstStartMs + burstDuration / 2;
+                registerCompletedStep(stepTime, burstDuration);
+
+                motionBurstActive = false;
+                motionBurstStartMs = 0;
+                belowEndThresholdSinceMs = 0;
+                motionBurstPeak = 0.0f;
+            }
+        } else {
+            belowEndThresholdSinceMs = 0;
+        }
     }
 
-    if (lastStepPeakMs != 0 && now - lastStepPeakMs > kStepGapTimeoutMs)
-        resetStepSequence("walking cadence stopped");
+    if (lastStepPeakMs != 0 && now - lastStepPeakMs > kStepGapTimeoutMs &&
+        !motionBurstActive) {
+        resetStepSequence("next step did not arrive in time");
+    }
 
     static uint32_t lastDebugMs = 0;
     if (now - lastDebugMs >= 250) {
-        Serial.printf("[MPU] dyn=%.2f gyro=%.2f signal=%.2f steps=%u/%u\\n",
+        Serial.printf("[MPU] dyn=%.2f gyro=%.2f signal=%.2f burst=%s steps=%u/%u\\n",
                       latestDynamicAcceleration, latestGyroMagnitude,
-                      filteredActivitySignal, completedSteps, kRequiredSteps);
+                      filteredActivitySignal, motionBurstActive ? "YES" : "NO",
+                      completedSteps, kRequiredSteps);
         lastDebugMs = now;
     }
 }

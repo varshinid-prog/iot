@@ -850,7 +850,7 @@ void setup() {
     triggerLatched = (digitalRead(START_TRIGGER_PIN) == LOW);
 
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-    Wire.setClock(100000);
+    Wire.setClock(50000);
 
     oledReady = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
     if (oledReady) {
@@ -874,6 +874,13 @@ void setup() {
     particleSensor.setPulseAmplitudeIR(0x1F);
     particleSensor.setPulseAmplitudeGreen(0);
     Serial.println("[MAX30102] initialized successfully");
+
+    Serial.println("[MPU6050] initializing...");
+
+    Wire.setClock(50000);
+    delay(50);
+
+    mpuReady = initMpu6050();
 
     Serial.println("[MPU6050] initializing...");
     mpuReady = initMpu6050();

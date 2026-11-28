@@ -107,20 +107,18 @@ static constexpr long kFingerIrThreshold = 50000; // Based on this module's obse
 static constexpr uint32_t kPulseWindowMs = 15000;
 static constexpr uint32_t kFingerLossTimeoutMs = 1500;
 static constexpr int kMinimumValidBpmSamples = 3;
-// Handheld activity verification: require a sustained, repeatable rhythm.
-// The sensor measures movement patterns, not physiological exertion.
+// Five-step handheld movement verification.
 static constexpr uint32_t kMpuSampleIntervalMs = 20;       // 50 Hz
-static constexpr uint32_t kRequiredMovementMs = 25000;     // 25 seconds
-static constexpr uint32_t kActivityReminderMs = 45000;
-static constexpr uint32_t kRhythmMinIntervalMs = 350;     // about 2.85 Hz max
-static constexpr uint32_t kRhythmMaxIntervalMs = 1200;    // about 0.83 Hz min
-static constexpr uint32_t kRhythmGapTimeoutMs = 1600;
-static constexpr uint32_t kMinimumIntervalsToStart = 4;   // reject isolated shakes
-static constexpr float kLinearPeakThreshold = 0.90f;      // m/s^2
-static constexpr float kLinearResetThreshold = 0.35f;     // hysteresis
-static constexpr float kGyroToLinearFactor = 0.60f;       // rad/s -> activity score
+static constexpr uint8_t kRequiredSteps = 5;
+static constexpr uint32_t kStepMinIntervalMs = 300;
+static constexpr uint32_t kStepMaxIntervalMs = 1200;
+static constexpr uint32_t kStepGapTimeoutMs = 1600;
+static constexpr float kStepPeakThreshold = 1.10f;         // m/s^2 activity score
+static constexpr float kStepPeakProminence = 0.45f;
+static constexpr float kStepCadenceTolerance = 0.35f;
+static constexpr float kGyroContribution = 0.15f;
 static constexpr float kGravityFilterAlpha = 0.02f;
-static constexpr float kActivityFilterAlpha = 0.25f;
+static constexpr float kActivityFilterAlpha = 0.35f;
 static constexpr uint32_t kDoneScreenMs = 12000;
 
 static bool pulseWindowActive = false;
@@ -133,23 +131,19 @@ static float bpmSum = 0.0f;
 static int validBpmSamples = 0;
 static float acceptedHeartRateBpm = 0.0f;
 
-// MPU rhythmic activity tracking.
+// MPU step tracking.
 static uint32_t lastMpuSampleMs = 0;
-static uint32_t lastValidMpuSampleMs = 0;
 static uint32_t lastActivityDisplayMs = 0;
-static uint32_t accumulatedMovementMs = 0;
-static uint32_t activityStartMs = 0;
-static uint32_t lastRhythmPeakMs = 0;
-static uint32_t rhythmStartMs = 0;
-static uint32_t rhythmIntervalCount = 0;
+static uint32_t lastStepPeakMs = 0;
+static uint32_t previousStepIntervalMs = 0;
+static uint8_t completedSteps = 0;
 static float gravityMagnitudeEstimate = 9.80665f;
 static float filteredActivitySignal = 0.0f;
 static float latestDynamicAcceleration = 0.0f;
 static float latestGyroMagnitude = 0.0f;
+static float localPeakValue = 0.0f;
+static uint32_t localPeakMs = 0;
 static bool gravityEstimateReady = false;
-static bool activitySignalArmed = true;
-static bool rhythmActive = false;
-static bool movementDetectedThisSample = false;
 
 // ------------------------- STATE MACHINE -------------------------
 enum SystemState {
@@ -216,21 +210,12 @@ static void showPulseScreen(const char *heading) {
 
 static void showActivityScreen() {
     if (!oledReady) return;
-
-    char line2[22];
-    char line3[22];
-    char line4[22];
-
-    const uint32_t progressSeconds = accumulatedMovementMs / 1000;
-    const uint32_t requiredSeconds = kRequiredMovementMs / 1000;
-
-    snprintf(line2, sizeof(line2), "Rhythm: %s",
-             rhythmActive ? "ACTIVE" : (movementDetectedThisSample ? "CHECKING" : "WAITING"));
-    snprintf(line3, sizeof(line3), "Signal: %.1f", filteredActivitySignal);
-    snprintf(line4, sizeof(line4), "Progress: %lu/%lu sec",
-             (unsigned long)progressSeconds, (unsigned long)requiredSeconds);
-
-    showScreen("REPEAT RHYTHMIC MOVE", line2, line3, line4);
+    char line2[22], line3[22], line4[22];
+    snprintf(line2, sizeof(line2), "%u/%u steps done", completedSteps, kRequiredSteps);
+    snprintf(line3, sizeof(line3), "Accel: %.1f m/s2", latestDynamicAcceleration);
+    snprintf(line4, sizeof(line4), "%s",
+             completedSteps >= kRequiredSteps ? "ACTIVITY VERIFIED" : "Walk with device");
+    showScreen("STEP VERIFICATION", line2, line3, line4);
 }
 
 static void enterState(SystemState nextState) {
@@ -258,24 +243,20 @@ static void enterState(SystemState nextState) {
             break;
 
         case DETECT_ACTIVITY:
-            Serial.println("[STATE] DETECT_ACTIVITY - sustained handheld rhythmic movement verification");
-            activityStartMs = millis();
+            Serial.println("[STATE] DETECT_ACTIVITY - complete 5 walking-like steps");
             lastMpuSampleMs = 0;
-            lastValidMpuSampleMs = 0;
             lastActivityDisplayMs = 0;
-            accumulatedMovementMs = 0;
-            lastRhythmPeakMs = 0;
-            rhythmStartMs = 0;
-            rhythmIntervalCount = 0;
+            lastStepPeakMs = 0;
+            previousStepIntervalMs = 0;
+            completedSteps = 0;
             gravityMagnitudeEstimate = 9.80665f;
             filteredActivitySignal = 0.0f;
             latestDynamicAcceleration = 0.0f;
             latestGyroMagnitude = 0.0f;
+            localPeakValue = 0.0f;
+            localPeakMs = 0;
             gravityEstimateReady = false;
-            activitySignalArmed = true;
-            rhythmActive = false;
-            movementDetectedThisSample = false;
-            showScreen("ACTIVITY DETECTION", "Hold sensor securely", "Repeat rhythmic moves", "for 25 seconds");
+            showScreen("STEP VERIFICATION", "Hold device securely", "Walk 5 steps", "with device in hand");
             break;
 
         case ROUTINE_COMPLETE: {
@@ -652,16 +633,44 @@ static bool initMpu6050() {
     return false;
 }
 
-static void resetRhythmProgress(const char *reason) {
-    if (rhythmActive || accumulatedMovementMs > 0) {
-        Serial.printf("[MPU6050] rhythm reset: %s\\n", reason);
+static void resetStepSequence(const char *reason) {
+    if (completedSteps > 0) Serial.printf("[MPU] Step sequence reset: %s\\n", reason);
+    completedSteps = 0;
+    lastStepPeakMs = 0;
+    previousStepIntervalMs = 0;
+    localPeakValue = 0.0f;
+    localPeakMs = 0;
+}
+
+static void registerStepPeak(uint32_t peakMs) {
+    if (lastStepPeakMs == 0) {
+        completedSteps = 1;
+        lastStepPeakMs = peakMs;
+        Serial.printf("[MPU] 1/%u step done (cadence candidate)\\n", kRequiredSteps);
+        return;
     }
-    accumulatedMovementMs = 0;
-    lastRhythmPeakMs = 0;
-    rhythmStartMs = 0;
-    rhythmIntervalCount = 0;
-    rhythmActive = false;
-    activitySignalArmed = true;
+
+    const uint32_t interval = peakMs - lastStepPeakMs;
+    const bool intervalValid = interval >= kStepMinIntervalMs && interval <= kStepMaxIntervalMs;
+    const bool cadenceConsistent = previousStepIntervalMs == 0 ||
+        fabsf((float)interval - (float)previousStepIntervalMs) <=
+        (float)previousStepIntervalMs * kStepCadenceTolerance;
+
+    if (!intervalValid || !cadenceConsistent) {
+        Serial.printf("[MPU] cadence rejected (%lu ms); restarting at step 1\\n",
+                      (unsigned long)interval);
+        completedSteps = 1;
+        previousStepIntervalMs = 0;
+        lastStepPeakMs = peakMs;
+        Serial.printf("[MPU] 1/%u step done (new candidate)\\n", kRequiredSteps);
+        return;
+    }
+
+    previousStepIntervalMs = interval;
+    lastStepPeakMs = peakMs;
+    if (completedSteps < kRequiredSteps) ++completedSteps;
+    Serial.printf("[MPU] %u/%u step done (interval=%lu ms)\\n",
+                  completedSteps, kRequiredSteps, (unsigned long)interval);
 }
 
 static void pollMpu6050() {
@@ -671,16 +680,15 @@ static void pollMpu6050() {
 
     uint8_t raw[14];
     if (!mpuReadRegisters(0x3B, raw, sizeof(raw))) {
-        movementDetectedThisSample = false;
-        if (lastValidMpuSampleMs != 0 &&
-            now - lastValidMpuSampleMs > kRhythmGapTimeoutMs) {
-            resetRhythmProgress("I2C sample gap");
+        if (lastStepPeakMs != 0 && now - lastStepPeakMs > kStepGapTimeoutMs)
+            resetStepSequence("sensor read gap");
+        static uint32_t lastErrorLogMs = 0;
+        if (now - lastErrorLogMs >= 1000) {
+            Serial.println("[MPU] I2C read failed; sample ignored");
+            lastErrorLogMs = now;
         }
-        Serial.println("[MPU6050] register read failed; sample ignored");
         return;
     }
-
-    lastValidMpuSampleMs = now;
 
     const int16_t rawAx = combineBytes(raw[0], raw[1]);
     const int16_t rawAy = combineBytes(raw[2], raw[3]);
@@ -689,7 +697,6 @@ static void pollMpu6050() {
     const int16_t rawGy = combineBytes(raw[10], raw[11]);
     const int16_t rawGz = combineBytes(raw[12], raw[13]);
 
-    // +/-4g = 8192 LSB/g; +/-500 deg/s = 65.5 LSB/(deg/s).
     const float ax = (rawAx / 8192.0f) * 9.80665f;
     const float ay = (rawAy / 8192.0f) * 9.80665f;
     const float az = (rawAz / 8192.0f) * 9.80665f;
@@ -697,8 +704,8 @@ static void pollMpu6050() {
     const float gy = (rawGy / 65.5f) * (PI / 180.0f);
     const float gz = (rawGz / 65.5f) * (PI / 180.0f);
 
-    const float accelerationMagnitude = sqrtf(ax * ax + ay * ay + az * az);
-    latestGyroMagnitude = sqrtf(gx * gx + gy * gy + gz * gz);
+    const float accelerationMagnitude = sqrtf(ax*ax + ay*ay + az*az);
+    latestGyroMagnitude = sqrtf(gx*gx + gy*gy + gz*gz);
 
     if (!gravityEstimateReady) {
         gravityMagnitudeEstimate = accelerationMagnitude;
@@ -708,69 +715,39 @@ static void pollMpu6050() {
                                     (accelerationMagnitude - gravityMagnitudeEstimate);
     }
 
-    // Removing the slowly changing gravity component makes this less sensitive
-    // to how the handheld sensor is oriented.
     latestDynamicAcceleration = fabsf(accelerationMagnitude - gravityMagnitudeEstimate);
-    const float gyroActivity = latestGyroMagnitude * kGyroToLinearFactor;
-    const float activitySignal = fmaxf(latestDynamicAcceleration, gyroActivity);
+    const float activitySignal = latestDynamicAcceleration +
+                                 latestGyroMagnitude * kGyroContribution;
     filteredActivitySignal += kActivityFilterAlpha *
                               (activitySignal - filteredActivitySignal);
 
-    movementDetectedThisSample = filteredActivitySignal >= kLinearPeakThreshold;
-
-    // A peak is counted only after the signal has first returned below the
-    // lower hysteresis threshold. This prevents one long shake from counting
-    // repeatedly as multiple movement cycles.
-    if (filteredActivitySignal <= kLinearResetThreshold) {
-        activitySignalArmed = true;
+    // Track each local maximum and confirm it only after a meaningful fall.
+    // This avoids the previous detector's fixed reset threshold getting stuck.
+    if (filteredActivitySignal > localPeakValue) {
+        localPeakValue = filteredActivitySignal;
+        localPeakMs = now;
+    } else if (localPeakMs != 0 &&
+               localPeakValue >= kStepPeakThreshold &&
+               localPeakValue - filteredActivitySignal >= kStepPeakProminence) {
+        const uint32_t peakTime = localPeakMs;
+        registerStepPeak(peakTime);
+        localPeakValue = filteredActivitySignal;
+        localPeakMs = now;
+    } else if (localPeakMs == 0) {
+        localPeakValue = filteredActivitySignal;
+        localPeakMs = now;
     }
 
-    if (activitySignalArmed && filteredActivitySignal >= kLinearPeakThreshold) {
-        activitySignalArmed = false;
+    if (lastStepPeakMs != 0 && now - lastStepPeakMs > kStepGapTimeoutMs)
+        resetStepSequence("walking cadence stopped");
 
-        if (lastRhythmPeakMs == 0) {
-            lastRhythmPeakMs = now;
-            rhythmIntervalCount = 0;
-        } else {
-            const uint32_t interval = now - lastRhythmPeakMs;
-
-            if (interval >= kRhythmMinIntervalMs &&
-                interval <= kRhythmMaxIntervalMs) {
-                lastRhythmPeakMs = now;
-                ++rhythmIntervalCount;
-
-                if (!rhythmActive &&
-                    rhythmIntervalCount >= kMinimumIntervalsToStart) {
-                    rhythmActive = true;
-                    rhythmStartMs = now;
-                    accumulatedMovementMs = 0;
-                    Serial.println("[MPU6050] sustained rhythm confirmed; 25-second timer started");
-                } else if (rhythmActive) {
-                    accumulatedMovementMs = now - rhythmStartMs;
-                }
-            } else {
-                // An early/late peak breaks the cadence. Treat it as the
-                // beginning of a new candidate sequence, not as progress.
-                lastRhythmPeakMs = now;
-                rhythmIntervalCount = 0;
-                rhythmActive = false;
-                accumulatedMovementMs = 0;
-                rhythmStartMs = 0;
-            }
-        }
+    static uint32_t lastDebugMs = 0;
+    if (now - lastDebugMs >= 250) {
+        Serial.printf("[MPU] dyn=%.2f gyro=%.2f signal=%.2f steps=%u/%u\\n",
+                      latestDynamicAcceleration, latestGyroMagnitude,
+                      filteredActivitySignal, completedSteps, kRequiredSteps);
+        lastDebugMs = now;
     }
-
-    // A missing beat means the user stopped or the cadence was lost.
-    if (lastRhythmPeakMs != 0 &&
-        now - lastRhythmPeakMs > kRhythmGapTimeoutMs) {
-        resetRhythmProgress("rhythmic movement stopped");
-    }
-
-    Serial.printf("[MPU6050] dyn=%.2f gyro=%.2f signal=%.2f rhythm=%s intervals=%lu progress=%lu ms\\n",
-                  latestDynamicAcceleration, latestGyroMagnitude,
-                  filteredActivitySignal, rhythmActive ? "YES" : "NO",
-                  (unsigned long)rhythmIntervalCount,
-                  (unsigned long)accumulatedMovementMs);
 }
 
 static void updateActivityDisplay() {
@@ -912,13 +889,9 @@ void loop() {
             pollMpu6050();
             updateActivityDisplay();
 
-            if (accumulatedMovementMs >= kRequiredMovementMs) {
-                Serial.printf("[MPU6050] activity requirement met: %lu ms accumulated movement\n",
-                              (unsigned long)accumulatedMovementMs);
+            if (completedSteps >= kRequiredSteps) {
+                Serial.println("[MPU] 5 walking-like steps verified");
                 enterState(ROUTINE_COMPLETE);
-            } else if (millis() - activityStartMs >= kActivityReminderMs) {
-                Serial.println("[MPU6050] still waiting for sufficient movement; continuing detection");
-                activityStartMs = millis();
             }
             break;
 

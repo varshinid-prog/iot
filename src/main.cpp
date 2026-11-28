@@ -95,6 +95,7 @@ static TfLiteTensor *outputTensor = nullptr;
 
 static int consecutivePersonFrames = 0;
 static uint32_t inferenceCount = 0;
+static float latestPersonScore = 0.0f;
 
 // ------------------------- SENSOR / DISPLAY -------------------------
 static Adafruit_SSD1306 display(128, 64, &Wire, -1);
@@ -186,42 +187,63 @@ static void showScreen(const char *line1,
     display.display();
 }
 
+static void showAlarmScreen() {
+    if (!oledReady) return;
+
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+    display.setCursor(0, 0);
+    display.println("ALARM ACTIVE");
+    display.println(PUBLIC_MODE ? "Buzzer: SILENT MODE" : "Buzzer: RINGING");
+    display.printf("Person: %d%%\n", (int)(latestPersonScore * 100.0f));
+    display.printf("Frames: %d/%d\n", consecutivePersonFrames, kFramesToConfirm);
+    display.println(consecutivePersonFrames > 0 ? "Person candidate..." : "Scanning for person");
+    display.printf("Frames scanned: %lu", (unsigned long)inferenceCount);
+    display.display();
+}
+
 static void showPulseScreen(const char *heading) {
     if (!oledReady) return;
 
-    char line2[22];
-    char line3[22];
-    char line4[22];
+    if (!oledReady) return;
 
-    if (!pulseWindowActive) {
-        snprintf(line2, sizeof(line2), "Place finger steadily");
-        snprintf(line3, sizeof(line3), "IR SENSOR: %ld", currentIrValue);
-        snprintf(line4, sizeof(line4), "Waiting for signal");
-    } else {
-        const uint32_t elapsed = millis() - pulseWindowStartMs;
-        const uint32_t remaining = (elapsed >= kPulseWindowMs)
-                                       ? 0
-                                       : (kPulseWindowMs - elapsed + 999) / 1000;
-        if (validBpmSamples > 0) {
-            snprintf(line3, sizeof(line3), "BPM: %.0f (%d)", latestBpm, validBpmSamples);
-        } else {
-            snprintf(line3, sizeof(line3), "BPM: detecting...");
-        }
-        snprintf(line2, sizeof(line2), "IR SENSOR: %ld", currentIrValue);
-        snprintf(line4, sizeof(line4), "Hold still: %lus", (unsigned long)remaining);
-    }
+    const uint32_t elapsed = pulseWindowActive ? millis() - pulseWindowStartMs : 0;
+    const uint32_t remaining = (!pulseWindowActive || elapsed >= kPulseWindowMs)
+                                   ? (pulseWindowActive ? 0 : kPulseWindowMs / 1000)
+                                   : (kPulseWindowMs - elapsed + 999) / 1000;
 
-    showScreen(heading, line2, line3, line4);
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+    display.setCursor(0, 0);
+    display.println(heading);
+    display.printf("Finger: %s\n", currentIrValue >= kFingerIrThreshold ? "DETECTED" : "PLACE FINGER");
+    display.printf("IR: %ld\n", currentIrValue);
+    if (validBpmSamples > 0) display.printf("Heart rate: %.0f BPM\n", latestBpm);
+    else display.println("Heart rate: detecting");
+    display.printf("Valid beats: %d\n", validBpmSamples);
+    if (pulseWindowActive) display.printf("Time left: %lus", (unsigned long)remaining);
+    else display.println("Waiting for finger...");
+    display.display();
 }
 
 static void showActivityScreen() {
     if (!oledReady) return;
-    char line2[22], line3[22], line4[22];
-    snprintf(line2, sizeof(line2), "%u/%u steps done", completedSteps, kRequiredSteps);
-    snprintf(line3, sizeof(line3), "Accel: %.1f m/s2", latestDynamicAcceleration);
-    snprintf(line4, sizeof(line4), "%s",
-             completedSteps >= kRequiredSteps ? "ACTIVITY VERIFIED" : "Walk with device");
-    showScreen("STEP VERIFICATION", line2, line3, line4);
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextWrap(false);
+    display.setCursor(0, 0);
+    display.println("WAKE-UP ACTIVITY");
+    display.printf("Progress: %u/%u movements\n", completedSteps, kRequiredSteps);
+    display.printf("Accel: %.1f m/s2\n", latestDynamicAcceleration);
+    display.printf("Gyro: %.1f rad/s\n", latestGyroMagnitude);
+    display.println(motionBurstActive ? "Movement detected!" : "Move device, then pause");
+    display.println(completedSteps >= kRequiredSteps ? "ACTIVITY VERIFIED" : "Keep going...");
+    display.display();
 }
 
 static void enterState(SystemState nextState) {
@@ -240,7 +262,8 @@ static void enterState(SystemState nextState) {
             consecutivePersonFrames = 0;
             buzzerIsOn = false;
             lastBuzzerToggleMs = 0;
-            showScreen("ALARM RINGING!", "Look at the camera", "Person detection", "will stop the alarm");
+            latestPersonScore = 0.0f;
+            showAlarmScreen();
             break;
 
         case MEASURE_HEART_RATE:
@@ -464,6 +487,7 @@ static bool runPersonDetection(bool &confirmedPerson) {
     // Official person-detection model output order: 1 = person, 0 = not-person.
     const float personScore = outputScore(1);
     const float noPersonScore = outputScore(0);
+    latestPersonScore = personScore;
     const bool personThisFrame = personScore >= kPersonThreshold &&
                                  personScore > noPersonScore;
 
@@ -477,6 +501,7 @@ static bool runPersonDetection(bool &confirmedPerson) {
                   confirmedPerson ? "PERSON" : (personThisFrame ? "PERSON_PENDING" : "NO_PERSON"),
                   static_cast<unsigned long>(millis() - invokeStart),
                   static_cast<unsigned long>(millis() - startMs));
+    showAlarmScreen();
     return true;
 }
 

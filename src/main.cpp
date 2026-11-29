@@ -266,23 +266,8 @@ static void enterState(SystemState nextState) {
             break;
 
         case MEASURE_HEART_RATE:
-            if (pollPulseSensor()) {
-                acceptedHeartRateBpm = bpmSum / static_cast<float>(validBpmSamples);
-                Serial.printf("[PULSE] Accepted heart rate: %.1f BPM\n", acceptedHeartRateBpm);
-                char acceptedLine[22];
-                snprintf(acceptedLine, sizeof(acceptedLine), "HR ACCEPTED: %.0f BPM", acceptedHeartRateBpm);
-                showScreen("HEART RATE COMPLETE", acceptedLine, "3 heartbeats collected", "Starting activity...");
-                delay(1200);
-                enterState(DETECT_ACTIVITY);
-            } else if (pulseTimedOut) {
-                showScreen("HEART RATE TIMEOUT",
-                           pulseWindowActive ? "Not enough valid beats" : "No finger detected",
-                           "Check finger placement", "Returning to ready...");
-                delay(2000);
-                enterState(WAITING_FOR_TRIGGER);
-            } else {
-                updatePulseUi();
-            }
+            Serial.println("[STATE] MEASURE_HEART_RATE");
+            showPulseScreen("MEASURE HEART RATE");
             break;
 
         case DETECT_ACTIVITY:
@@ -982,8 +967,18 @@ void loop() {
         case MEASURE_HEART_RATE:
             if (pollPulseSensor()) {
                 acceptedHeartRateBpm = bpmSum / static_cast<float>(validBpmSamples);
-                Serial.printf("[PULSE] Accepted heart rate: %.1f BPM\n", acceptedHeartRateBpm);
+                Serial.printf("[PULSE] Accepted heart rate: %.1f BPM\\n", acceptedHeartRateBpm);
+                char acceptedLine[22];
+                snprintf(acceptedLine, sizeof(acceptedLine), "HR ACCEPTED: %.0f BPM", acceptedHeartRateBpm);
+                showScreen("HEART RATE COMPLETE", acceptedLine, "3 heartbeats collected", "Starting activity...");
+                delay(1200);
                 enterState(DETECT_ACTIVITY);
+            } else if (pulseTimedOut) {
+                showScreen("HEART RATE TIMEOUT",
+                           pulseWindowActive ? "Not enough valid beats" : "No finger detected",
+                           "Check finger placement", "Returning to ready...");
+                delay(2000);
+                enterState(WAITING_FOR_TRIGGER);
             } else {
                 updatePulseUi();
             }

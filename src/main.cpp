@@ -110,12 +110,15 @@ static constexpr int kMinimumValidBpmSamples = kRequiredHeartbeats - 1;
 static constexpr uint32_t kFingerWaitTimeoutMs = 15000;
 static constexpr uint32_t kPulseMeasurementTimeoutMs = 20000;
 static constexpr uint32_t kFingerLossTimeoutMs = 5000;
-// Simple handheld movement counter: acceleration change + cooldown.
-// It counts movement gestures, not physical distance or verified walking steps.
+// Handheld movement gesture counter with a stationary baseline.
 static constexpr uint32_t kMpuSampleIntervalMs = 20;
 static constexpr uint8_t kRequiredSteps = 5;
-static constexpr int kMovementDeltaThreshold = 1200;
-static constexpr uint32_t kMovementCooldownMs = 600;
+static constexpr uint32_t kMpuCalibrationMs = 2000;
+static constexpr int kMovementThreshold = 2500;      // about 0.30 g at +/-4 g
+static constexpr int kMovementResetThreshold = 1200; // return-to-rest hysteresis
+static constexpr uint8_t kMovementConfirmSamples = 3;
+static constexpr uint8_t kMovementResetSamples = 5;
+static constexpr uint32_t kMovementCooldownMs = 700;
 static constexpr uint32_t kDoneScreenMs = 12000;
 
 static bool pulseWindowActive = false;
@@ -135,8 +138,13 @@ static float acceptedHeartRateBpm = 0.0f;
 static uint32_t lastMpuSampleMs = 0;
 static uint32_t lastActivityDisplayMs = 0;
 static uint32_t lastMovementCountMs = 0;
-static int16_t previousAx = 0, previousAy = 0, previousAz = 0;
-static bool previousAccelReady = false;
+static uint32_t mpuCalibrationStartMs = 0;
+static int64_t calibrationAxSum = 0, calibrationAySum = 0, calibrationAzSum = 0;
+static uint16_t calibrationSamples = 0;
+static int16_t baselineAx = 0, baselineAy = 0, baselineAz = 0;
+static uint8_t movementHighSamples = 0, movementRestSamples = 0;
+static bool mpuCalibrated = false;
+static bool movementArmed = true;
 static uint8_t completedSteps = 0;
 static float latestDynamicAcceleration = 0.0f;
 static float latestGyroMagnitude = 0.0f;
@@ -254,10 +262,16 @@ static void enterState(SystemState nextState) {
             lastActivityDisplayMs = 0;
             completedSteps = 0;
             lastMovementCountMs = 0;
-            previousAccelReady = false;
+            mpuCalibrationStartMs = millis();
+            calibrationAxSum = calibrationAySum = calibrationAzSum = 0;
+            calibrationSamples = 0;
+            baselineAx = baselineAy = baselineAz = 0;
+            movementHighSamples = movementRestSamples = 0;
+            mpuCalibrated = false;
+            movementArmed = true;
             latestDynamicAcceleration = 0.0f;
             latestGyroMagnitude = 0.0f;
-            showScreen("MOVEMENT CHECK", "Shake / move device", "Count 5 movements", "Keep going until done");
+            showScreen("MOVEMENT CHECK", "Hold device still", "Calibrating MPU...", "Please wait 2 seconds");
             break;
 
         case ROUTINE_COMPLETE: {
@@ -670,26 +684,59 @@ static void pollMpu6050() {
     const int16_t ax = combineBytes(raw[0], raw[1]);
     const int16_t ay = combineBytes(raw[2], raw[3]);
     const int16_t az = combineBytes(raw[4], raw[5]);
-    if (!previousAccelReady) {
-        previousAx = ax; previousAy = ay; previousAz = az;
-        previousAccelReady = true;
+
+    // Average stationary samples first; startup noise cannot count as motion.
+    if (!mpuCalibrated) {
+        calibrationAxSum += ax;
+        calibrationAySum += ay;
+        calibrationAzSum += az;
+        ++calibrationSamples;
+        if (now - mpuCalibrationStartMs >= kMpuCalibrationMs && calibrationSamples >= 20) {
+            baselineAx = (int16_t)(calibrationAxSum / calibrationSamples);
+            baselineAy = (int16_t)(calibrationAySum / calibrationSamples);
+            baselineAz = (int16_t)(calibrationAzSum / calibrationSamples);
+            mpuCalibrated = true;
+            movementArmed = true;
+            Serial.printf("[MPU] Baseline calibrated from %u samples. Move device to count.\\n",
+                          calibrationSamples);
+            showScreen("MOVEMENT CHECK", "MPU READY", "Move device, then", "return to rest position");
+        }
         return;
     }
 
-    const int dx = abs((int)ax - (int)previousAx);
-    const int dy = abs((int)ay - (int)previousAy);
-    const int dz = abs((int)az - (int)previousAz);
-    const int largestChange = max(dx, max(dy, dz));
-    previousAx = ax; previousAy = ay; previousAz = az;
-    latestDynamicAcceleration = largestChange;
+    const int dx = (int)ax - (int)baselineAx;
+    const int dy = (int)ay - (int)baselineAy;
+    const int dz = (int)az - (int)baselineAz;
+    const int deviation = max(abs(dx), max(abs(dy), abs(dz)));
+    latestDynamicAcceleration = deviation;
 
-    // A movement increments the counter once per cooldown. Count never decreases.
-    if (largestChange >= kMovementDeltaThreshold &&
-        (lastMovementCountMs == 0 || now - lastMovementCountMs >= kMovementCooldownMs)) {
-        if (completedSteps < kRequiredSteps) ++completedSteps;
-        lastMovementCountMs = now;
-        Serial.printf("[MPU] Movement counted: %u/%u (axis delta=%d)\\n",
-                      completedSteps, kRequiredSteps, largestChange);
+    if (movementArmed) {
+        if (deviation >= kMovementThreshold) {
+            if (movementHighSamples < kMovementConfirmSamples) ++movementHighSamples;
+        } else {
+            movementHighSamples = 0;
+        }
+        if (movementHighSamples >= kMovementConfirmSamples &&
+            (lastMovementCountMs == 0 || now - lastMovementCountMs >= kMovementCooldownMs)) {
+            if (completedSteps < kRequiredSteps) ++completedSteps;
+            lastMovementCountMs = now;
+            movementArmed = false;
+            movementRestSamples = 0;
+            movementHighSamples = 0;
+            Serial.printf("[MPU] Movement counted: %u/%u (baseline deviation=%d)\\n",
+                          completedSteps, kRequiredSteps, deviation);
+        }
+    } else {
+        if (deviation <= kMovementResetThreshold) {
+            if (movementRestSamples < kMovementResetSamples) ++movementRestSamples;
+        } else {
+            movementRestSamples = 0;
+        }
+        if (movementRestSamples >= kMovementResetSamples) {
+            movementArmed = true;
+            movementRestSamples = 0;
+            Serial.println("[MPU] Ready for next movement");
+        }
     }
 }
 

@@ -599,9 +599,11 @@ static bool pollPulseSensor() {
         return false;
     }
     if (pulseWindowActive && now - pulseWindowStartMs >= kPulseMeasurementTimeoutMs &&
-        detectedHeartbeatCount < kRequiredHeartbeats) {
-        Serial.printf("[PULSE] TIMEOUT: only %d/%d heartbeats detected\n",
-                      detectedHeartbeatCount, kRequiredHeartbeats);
+        (detectedHeartbeatCount < kRequiredHeartbeats ||
+         validBpmSamples < kMinimumValidBpmSamples)) {
+        Serial.printf("[PULSE] TIMEOUT: heartbeats=%d/%d valid intervals=%d/%d\\n",
+                      detectedHeartbeatCount, kRequiredHeartbeats,
+                      validBpmSamples, kMinimumValidBpmSamples);
         pulseTimedOut = true;
         return false;
     }

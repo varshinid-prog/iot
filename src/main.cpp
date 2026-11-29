@@ -105,9 +105,11 @@ static bool maxReady = false;
 static bool mpuReady = false;
 
 static constexpr long kFingerIrThreshold = 50000; // Based on this module's observed readings
-static constexpr uint32_t kPulseWindowMs = 15000;
-static constexpr uint32_t kFingerLossTimeoutMs = 1500;
-static constexpr int kMinimumValidBpmSamples = 3;
+static constexpr int kRequiredHeartbeats = 3;
+static constexpr int kMinimumValidBpmSamples = kRequiredHeartbeats - 1;
+static constexpr uint32_t kFingerWaitTimeoutMs = 15000;
+static constexpr uint32_t kPulseMeasurementTimeoutMs = 20000;
+static constexpr uint32_t kFingerLossTimeoutMs = 5000;
 // Five deliberate handheld movement strokes, intended to represent roughly
 // a 1.5 ft (0.457 m) hand movement per step. IMUs cannot measure that distance
 // reliably by double integration, so count one complete motion burst + settle.
@@ -128,7 +130,10 @@ static constexpr uint32_t kDoneScreenMs = 12000;
 
 static bool pulseWindowActive = false;
 static uint32_t pulseWindowStartMs = 0;
+static uint32_t pulseStateStartMs = 0;
 static uint32_t lastFingerSeenMs = 0;
+static int detectedHeartbeatCount = 0;
+static bool pulseTimedOut = false;
 static uint32_t lastBeatMs = 0;
 static long currentIrValue = 0;
 static float latestBpm = 0.0f;
@@ -206,27 +211,21 @@ static void showAlarmScreen() {
 
 static void showPulseScreen(const char *heading) {
     if (!oledReady) return;
-
-    if (!oledReady) return;
-
-    const uint32_t elapsed = pulseWindowActive ? millis() - pulseWindowStartMs : 0;
-    const uint32_t remaining = (!pulseWindowActive || elapsed >= kPulseWindowMs)
-                                   ? (pulseWindowActive ? 0 : kPulseWindowMs / 1000)
-                                   : (kPulseWindowMs - elapsed + 999) / 1000;
-
+    const bool fingerDetected = pulseWindowActive || currentIrValue >= kFingerIrThreshold;
+    const int progress = detectedHeartbeatCount > kRequiredHeartbeats ? kRequiredHeartbeats : detectedHeartbeatCount;
     display.clearDisplay();
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
     display.setTextWrap(false);
     display.setCursor(0, 0);
-    display.println(heading);
-    display.printf("Finger: %s\n", currentIrValue >= kFingerIrThreshold ? "DETECTED" : "PLACE FINGER");
+    display.println(fingerDetected ? "FINGER DETECTED" : "WAITING FOR FINGER");
+    if (latestBpm > 0.0f) display.printf("Latest: %.0f BPM\n", latestBpm);
+    else display.println("Latest: -- BPM");
+    display.printf("Valid beats: %d/%d\n", progress, kRequiredHeartbeats);
     display.printf("IR: %ld\n", currentIrValue);
-    if (validBpmSamples > 0) display.printf("Heart rate: %.0f BPM\n", latestBpm);
-    else display.println("Heart rate: detecting");
-    display.printf("Valid beats: %d\n", validBpmSamples);
-    if (pulseWindowActive) display.printf("Time left: %lus", (unsigned long)remaining);
-    else display.println("Waiting for finger...");
+    const int barWidth = 120 * progress / kRequiredHeartbeats;
+    display.drawRect(3, 54, 122, 8, SSD1306_WHITE);
+    if (barWidth > 0) display.fillRect(4, 55, barWidth, 6, SSD1306_WHITE);
     display.display();
 }
 
@@ -267,8 +266,23 @@ static void enterState(SystemState nextState) {
             break;
 
         case MEASURE_HEART_RATE:
-            Serial.println("[STATE] MEASURE_HEART_RATE");
-            showPulseScreen("MEASURE HEART RATE");
+            if (pollPulseSensor()) {
+                acceptedHeartRateBpm = bpmSum / static_cast<float>(validBpmSamples);
+                Serial.printf("[PULSE] Accepted heart rate: %.1f BPM\n", acceptedHeartRateBpm);
+                char acceptedLine[22];
+                snprintf(acceptedLine, sizeof(acceptedLine), "HR ACCEPTED: %.0f BPM", acceptedHeartRateBpm);
+                showScreen("HEART RATE COMPLETE", acceptedLine, "3 heartbeats collected", "Starting activity...");
+                delay(1200);
+                enterState(DETECT_ACTIVITY);
+            } else if (pulseTimedOut) {
+                showScreen("HEART RATE TIMEOUT",
+                           pulseWindowActive ? "Not enough valid beats" : "No finger detected",
+                           "Check finger placement", "Returning to ready...");
+                delay(2000);
+                enterState(WAITING_FOR_TRIGGER);
+            } else {
+                updatePulseUi();
+            }
             break;
 
         case DETECT_ACTIVITY:
@@ -521,35 +535,36 @@ static void resetPulseWindow() {
     latestBpm = 0.0f;
     bpmSum = 0.0f;
     validBpmSamples = 0;
+    detectedHeartbeatCount = 0;
 }
 
 static void startPulseMeasurement() {
     resetPulseWindow();
     currentIrValue = 0;
+    pulseStateStartMs = millis();
+    pulseTimedOut = false;
     drainPulseFifo();
 }
 
 static bool pollPulseSensor() {
     particleSensor.check();
-
     while (particleSensor.available()) {
         currentIrValue = particleSensor.getIR();
         const uint32_t now = millis();
-
         if (currentIrValue >= kFingerIrThreshold) {
             lastFingerSeenMs = now;
-
             if (!pulseWindowActive) {
                 pulseWindowActive = true;
                 pulseWindowStartMs = now;
                 lastBeatMs = 0;
                 bpmSum = 0.0f;
                 validBpmSamples = 0;
+                detectedHeartbeatCount = 0;
                 latestBpm = 0.0f;
-                Serial.println("[PULSE] Finger signal detected; measurement window started");
+                Serial.println("[PULSE] Finger detected; collecting 3 heartbeats");
             }
-
             if (checkForBeat(currentIrValue)) {
+                ++detectedHeartbeatCount;
                 if (lastBeatMs != 0) {
                     const uint32_t delta = now - lastBeatMs;
                     if (delta > 0) {
@@ -558,27 +573,40 @@ static bool pollPulseSensor() {
                             latestBpm = bpm;
                             bpmSum += bpm;
                             ++validBpmSamples;
-                            Serial.printf("[PULSE] beat %.1f BPM (valid samples: %d)\n",
-                                          bpm, validBpmSamples);
+                            Serial.printf("[PULSE] beat %.1f BPM | heartbeats %d/%d | valid intervals %d/%d\n",
+                                          bpm, detectedHeartbeatCount, kRequiredHeartbeats,
+                                          validBpmSamples, kMinimumValidBpmSamples);
+                        } else {
+                            Serial.printf("[PULSE] ignored out-of-range beat: %.1f BPM\n", bpm);
                         }
                     }
+                } else {
+                    Serial.println("[PULSE] First heartbeat detected; waiting for next two intervals");
                 }
                 lastBeatMs = now;
             }
         }
-
         particleSensor.nextSample();
     }
-
-    // If finger contact is lost, discard the partial window and ask for a steady retry.
-    if (pulseWindowActive && millis() - lastFingerSeenMs > kFingerLossTimeoutMs) {
-        Serial.println("[PULSE] Finger contact lost; restarting measurement window");
+    const uint32_t now = millis();
+    if (pulseWindowActive && now - lastFingerSeenMs > kFingerLossTimeoutMs) {
+        Serial.println("[PULSE] Finger contact lost; waiting for finger again");
         resetPulseWindow();
     }
-
-    return pulseWindowActive &&
-           (millis() - pulseWindowStartMs >= kPulseWindowMs) &&
-           (validBpmSamples >= kMinimumValidBpmSamples);
+    if (!pulseWindowActive && now - pulseStateStartMs >= kFingerWaitTimeoutMs) {
+        Serial.println("[PULSE] TIMEOUT: no finger detected");
+        pulseTimedOut = true;
+        return false;
+    }
+    if (pulseWindowActive && now - pulseWindowStartMs >= kPulseMeasurementTimeoutMs &&
+        detectedHeartbeatCount < kRequiredHeartbeats) {
+        Serial.printf("[PULSE] TIMEOUT: only %d/%d heartbeats detected\n",
+                      detectedHeartbeatCount, kRequiredHeartbeats);
+        pulseTimedOut = true;
+        return false;
+    }
+    return pulseWindowActive && detectedHeartbeatCount >= kRequiredHeartbeats &&
+           validBpmSamples >= kMinimumValidBpmSamples;
 }
 
 static void beginHeartRateMeasurement() {
@@ -905,9 +933,6 @@ void setup() {
     Wire.setClock(50000);
     delay(50);
 
-    mpuReady = initMpu6050();
-
-    Serial.println("[MPU6050] initializing...");
     mpuReady = initMpu6050();
     if (!mpuReady) {
         Serial.println("[FATAL] MPU6050 initialization failed");

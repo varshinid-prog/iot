@@ -612,15 +612,24 @@ static bool mpuWriteRegister(uint8_t reg, uint8_t value) {
 }
 
 static bool mpuReadRegisters(uint8_t startReg, uint8_t *buffer, size_t length) {
-    Wire.beginTransmission(mpuAddress);
-    Wire.write(startReg);
-    if (Wire.endTransmission(false) != 0) return false;
+    // Retry brief I2C failures on the shared OLED/sensor bus.
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        Wire.beginTransmission(mpuAddress);
+        Wire.write(startReg);
+        if (Wire.endTransmission(false) == 0) {
+            const size_t received = Wire.requestFrom(
+                (uint8_t)mpuAddress, (uint8_t)length, (uint8_t)true);
 
-    const size_t received = Wire.requestFrom((uint8_t)mpuAddress, (uint8_t)length, (uint8_t)true);
-    if (received != length) return false;
+            if (received == length) {
+                for (size_t i = 0; i < length; ++i) buffer[i] = Wire.read();
+                return true;
+            }
 
-    for (size_t i = 0; i < length; ++i) buffer[i] = Wire.read();
-    return true;
+            while (Wire.available()) Wire.read();
+        }
+        delayMicroseconds(500);
+    }
+    return false;
 }
 
 static int16_t combineBytes(uint8_t highByte, uint8_t lowByte) {
@@ -675,7 +684,8 @@ static void pollMpu6050() {
     if (lastMpuSampleMs != 0 && now - lastMpuSampleMs < kMpuSampleIntervalMs) return;
     lastMpuSampleMs = now;
 
-    uint8_t raw[14];
+    // Only accelerometer X/Y/Z are needed; read their six bytes, not gyro/temp.
+    uint8_t raw[6];
     if (!mpuReadRegisters(0x3B, raw, sizeof(raw))) {
         static uint32_t lastErrorLogMs = 0;
         if (now - lastErrorLogMs >= 1000) {

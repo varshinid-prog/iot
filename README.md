@@ -1,4 +1,4 @@
-# Smart Alarm Clock — ESP32-CAM + TinyML + MAX30102
+# Smart Alarm Clock — ESP32-CAM + TinyML + MAX30102 + MPU6050
 
 An offline smart-alarm prototype built around the **AI-Thinker ESP32-CAM**. The system uses an onboard camera and a pretrained TensorFlow Lite Micro model to confirm that a person is present, then measures heart rate with a MAX30102 and displays the process on an SSD1306 OLED.
 

@@ -509,6 +509,11 @@ static void startPulseMeasurement() {
 }
 
 static bool pollPulseSensor() {
+    // Complete immediately once all five valid BPM intervals are collected.
+    if (pulseWindowActive && validBpmSamples >= kRequiredValidBpmSamples) {
+        return true;
+    }
+
     particleSensor.check();
     while (particleSensor.available()) {
         currentIrValue = particleSensor.getIR();
@@ -554,6 +559,12 @@ static bool pollPulseSensor() {
             }
         }
         particleSensor.nextSample();
+
+        // Do not let the finger-loss check reset a completed measurement.
+        if (pulseWindowActive && validBpmSamples >= kRequiredValidBpmSamples) {
+            Serial.println("[PULSE] Five valid readings collected; completing measurement.");
+            return true;
+        }
     }
     const uint32_t now = millis();
     if (pulseWindowActive && now - lastFingerSeenMs > kFingerLossTimeoutMs) {
@@ -561,7 +572,7 @@ static bool pollPulseSensor() {
 
         // Reset collection, but keep polling the sensor.
         pulseWindowActive = false;
-            lastFingerSeenMs = 0;
+        lastFingerSeenMs = 0;
         lastBeatMs = 0;
         validBpmSamples = 0;
         bpmSum = 0.0f;

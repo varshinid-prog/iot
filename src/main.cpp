@@ -10,12 +10,14 @@
  * 2. Buzzer rings while the camera runs the original person/not-person model.
  * 3. Three consecutive person-positive frames stop the alarm.
  * 4. MAX30102 takes one heart-rate measurement after person detection.
- * 5. MPU6050 monitors real accelerometer and gyroscope movement.
+ * 5. MPU6515-compatible module detects five deliberate movement gestures
+ *    using changes in accelerometer readings (no gyroscope processing).
  * 6. OLED displays heart-rate, live movement status and routine completion.
  *
  * Important limitations:
  * - The model detects person presence, NOT standing posture.
- * - MPU6050 movement thresholds are configurable and may need calibration for mounting and user movement.
+ * - Movement gestures are detected from changes between consecutive accelerometer samples;
+ *   the threshold may need tuning for the device enclosure and user's movement.
  * - MAX30102 heart-rate values are demonstration estimates, not medical readings.
  * - No RTC is installed: the jumper is a manual alarm-start trigger for the demo.
  */
@@ -108,15 +110,14 @@ static constexpr long kFingerIrThreshold = 40000; // Based on this module's obse
 static constexpr int kRequiredValidBpmSamples = 5;
 static constexpr float kMaxBpmDifference = 20.0f;
 static constexpr uint32_t kFingerLossTimeoutMs = 10000;
-// Handheld movement gesture counter with a stationary baseline.
+// Simple handheld movement-gesture detector.
+// Delta is the change in the 3-axis accelerometer vector between adjacent samples.
 static constexpr uint32_t kMpuSampleIntervalMs = 20;
-static constexpr uint8_t kRequiredSteps = 5;
-static constexpr uint32_t kMpuCalibrationMs = 2000;
-static constexpr int kMovementThreshold = 2500;      // about 0.30 g at +/-4 g
-static constexpr int kMovementResetThreshold = 1200; // return-to-rest hysteresis
-static constexpr uint8_t kMovementConfirmSamples = 3;
-static constexpr uint8_t kMovementResetSamples = 5;
-static constexpr uint32_t kMovementCooldownMs = 700;
+static constexpr uint8_t kRequiredMovements = 5;
+static constexpr int kMovementDeltaThreshold = 1800; // raw accel counts; tune on-device
+static constexpr int kMovementQuietThreshold = 700;  // raw counts; gesture has settled
+static constexpr uint8_t kMovementQuietSamples = 3;  // 3 x 20 ms = 60 ms
+static constexpr uint32_t kMovementCooldownMs = 350;
 static constexpr uint32_t kDoneScreenMs = 12000;
 
 static bool pulseWindowActive = false;
@@ -133,16 +134,12 @@ static float acceptedHeartRateBpm = 0.0f;
 static uint32_t lastMpuSampleMs = 0;
 static uint32_t lastActivityDisplayMs = 0;
 static uint32_t lastMovementCountMs = 0;
-static uint32_t mpuCalibrationStartMs = 0;
-static int64_t calibrationAxSum = 0, calibrationAySum = 0, calibrationAzSum = 0;
-static uint16_t calibrationSamples = 0;
-static int16_t baselineAx = 0, baselineAy = 0, baselineAz = 0;
-static uint8_t movementHighSamples = 0, movementRestSamples = 0;
-static bool mpuCalibrated = false;
+static int16_t previousAx = 0, previousAy = 0, previousAz = 0;
+static bool havePreviousMpuSample = false;
 static bool movementArmed = true;
-static uint8_t completedSteps = 0;
-static float latestDynamicAcceleration = 0.0f;
-static float latestGyroMagnitude = 0.0f;
+static uint8_t movementQuietSamples = 0;
+static uint8_t completedMovements = 0;
+static float latestAccelerationDelta = 0.0f;
 
 // ------------------------- STATE MACHINE -------------------------
 enum SystemState {
@@ -220,9 +217,9 @@ static void showActivityScreen() {
     display.setTextWrap(false);
     display.setCursor(0, 0);
     display.println("WAKE-UP ACTIVITY");
-    display.printf("Movements: %u/%u\\n", completedSteps, kRequiredSteps);
-    display.println("Shake / move device");
-    display.println(completedSteps >= kRequiredSteps ? "ACTIVITY VERIFIED" : "Keep moving...");
+    display.printf("Movements: %u/%u\\n", completedMovements, kRequiredMovements);
+    display.println("Move device briefly");
+    display.println(completedMovements >= kRequiredMovements ? "ACTIVITY VERIFIED" : "Keep moving...");
     display.display();
 }
 
@@ -252,21 +249,17 @@ static void enterState(SystemState nextState) {
             break;
 
         case DETECT_ACTIVITY:
-            Serial.println("[STATE] DETECT_ACTIVITY - complete 5 walking-like steps");
+            Serial.println("[STATE] DETECT_ACTIVITY - complete 5 movement gestures");
             lastMpuSampleMs = 0;
             lastActivityDisplayMs = 0;
-            completedSteps = 0;
+            completedMovements = 0;
             lastMovementCountMs = 0;
-            mpuCalibrationStartMs = millis();
-            calibrationAxSum = calibrationAySum = calibrationAzSum = 0;
-            calibrationSamples = 0;
-            baselineAx = baselineAy = baselineAz = 0;
-            movementHighSamples = movementRestSamples = 0;
-            mpuCalibrated = false;
+            previousAx = previousAy = previousAz = 0;
+            havePreviousMpuSample = false;
             movementArmed = true;
-            latestDynamicAcceleration = 0.0f;
-            latestGyroMagnitude = 0.0f;
-            showScreen("MOVEMENT CHECK", "Hold device still", "Calibrating MPU...", "Please wait 2 seconds");
+            movementQuietSamples = 0;
+            latestAccelerationDelta = 0.0f;
+            showScreen("MOVEMENT CHECK", "Move device briefly", "5 gestures required", "Then let it settle");
             break;
 
         case ROUTINE_COMPLETE: {
@@ -597,8 +590,8 @@ static void updatePulseUi() {
     }
 }
 
-// ------------------------- MPU6050 INITIALIZATION AND ACTIVITY -------------------------
-// MPU6050 register-level driver. This deliberately avoids Adafruit Unified
+// ------------------------- MPU6515-COMPATIBLE ACCELEROMETER INITIALIZATION AND ACTIVITY -------------------------
+// MPU6515-compatible register-level accelerometer driver. This deliberately avoids Adafruit Unified
 // Sensor because its sensor_t typedef conflicts with esp_camera's sensor_t.
 static constexpr uint8_t MPU6050_ADDR_LOW = 0x68;
 static constexpr uint8_t MPU6050_ADDR_HIGH = 0x69;
@@ -653,10 +646,9 @@ static bool initMpu6050() {
     if (!mpuWriteRegister(0x6B, 0x00)) return false;
     delay(100);
 
-    // DLPF_CFG=3 (44 Hz accel / 42 Hz gyro), +/-4g, +/-500 degrees/sec.
+    // DLPF_CFG=3; accelerometer range +/-4g. Only accelerometer data is used.
     if (!mpuWriteRegister(0x1A, 0x03)) return false;
     if (!mpuWriteRegister(0x1C, 0x08)) return false;
-    if (!mpuWriteRegister(0x1B, 0x08)) return false;
     if (!mpuWriteRegister(0x19, 0x04)) return false; // 200 Hz sample rate
 
     uint8_t whoAmI = 0;
@@ -684,7 +676,7 @@ static void pollMpu6050() {
     if (lastMpuSampleMs != 0 && now - lastMpuSampleMs < kMpuSampleIntervalMs) return;
     lastMpuSampleMs = now;
 
-    // Only accelerometer X/Y/Z are needed; read their six bytes, not gyro/temp.
+    // Read only accelerometer X/Y/Z (six bytes).
     uint8_t raw[6];
     if (!mpuReadRegisters(0x3B, raw, sizeof(raw))) {
         static uint32_t lastErrorLogMs = 0;
@@ -699,56 +691,58 @@ static void pollMpu6050() {
     const int16_t ay = combineBytes(raw[2], raw[3]);
     const int16_t az = combineBytes(raw[4], raw[5]);
 
-    // Average stationary samples first; startup noise cannot count as motion.
-    if (!mpuCalibrated) {
-        calibrationAxSum += ax;
-        calibrationAySum += ay;
-        calibrationAzSum += az;
-        ++calibrationSamples;
-        if (now - mpuCalibrationStartMs >= kMpuCalibrationMs && calibrationSamples >= 20) {
-            baselineAx = (int16_t)(calibrationAxSum / calibrationSamples);
-            baselineAy = (int16_t)(calibrationAySum / calibrationSamples);
-            baselineAz = (int16_t)(calibrationAzSum / calibrationSamples);
-            mpuCalibrated = true;
-            movementArmed = true;
-            Serial.printf("[MPU] Baseline calibrated from %u samples. Move device to count.\\n",
-                          calibrationSamples);
-            showScreen("MOVEMENT CHECK", "MPU READY", "Move device, then", "return to rest position");
-        }
+    // The first sample establishes a previous reading; no calibration period is needed.
+    if (!havePreviousMpuSample) {
+        previousAx = ax;
+        previousAy = ay;
+        previousAz = az;
+        havePreviousMpuSample = true;
         return;
     }
 
-    const int dx = (int)ax - (int)baselineAx;
-    const int dy = (int)ay - (int)baselineAy;
-    const int dz = (int)az - (int)baselineAz;
-    const int deviation = max(abs(dx), max(abs(dy), abs(dz)));
-    latestDynamicAcceleration = deviation;
+    // Measure how much the acceleration vector changed since the previous sample.
+    const int dx = (int)ax - (int)previousAx;
+    const int dy = (int)ay - (int)previousAy;
+    const int dz = (int)az - (int)previousAz;
+
+    previousAx = ax;
+    previousAy = ay;
+    previousAz = az;
+
+    const float accelerationDelta = sqrtf(
+        (float)dx * dx + (float)dy * dy + (float)dz * dz
+    );
+    latestAccelerationDelta = accelerationDelta;
 
     if (movementArmed) {
-        if (deviation >= kMovementThreshold) {
-            if (movementHighSamples < kMovementConfirmSamples) ++movementHighSamples;
-        } else {
-            movementHighSamples = 0;
-        }
-        if (movementHighSamples >= kMovementConfirmSamples &&
-            (lastMovementCountMs == 0 || now - lastMovementCountMs >= kMovementCooldownMs)) {
-            if (completedSteps < kRequiredSteps) ++completedSteps;
+        // One threshold crossing registers one gesture.
+        if (accelerationDelta >= kMovementDeltaThreshold &&
+            (lastMovementCountMs == 0 ||
+             now - lastMovementCountMs >= kMovementCooldownMs)) {
+
+            if (completedMovements < kRequiredMovements) ++completedMovements;
+
             lastMovementCountMs = now;
             movementArmed = false;
-            movementRestSamples = 0;
-            movementHighSamples = 0;
-            Serial.printf("[MPU] Movement counted: %u/%u (baseline deviation=%d)\\n",
-                          completedSteps, kRequiredSteps, deviation);
+            movementQuietSamples = 0;
+
+            Serial.printf(
+                "[MPU] Movement detected: %u/%u (accel delta=%.0f)\\n",
+                completedMovements, kRequiredMovements, accelerationDelta
+            );
         }
     } else {
-        if (deviation <= kMovementResetThreshold) {
-            if (movementRestSamples < kMovementResetSamples) ++movementRestSamples;
+        // Rearm after a brief quiet period and the minimum cooldown.
+        if (accelerationDelta <= kMovementQuietThreshold) {
+            if (movementQuietSamples < kMovementQuietSamples) ++movementQuietSamples;
         } else {
-            movementRestSamples = 0;
+            movementQuietSamples = 0;
         }
-        if (movementRestSamples >= kMovementResetSamples) {
+
+        if (movementQuietSamples >= kMovementQuietSamples &&
+            now - lastMovementCountMs >= kMovementCooldownMs) {
             movementArmed = true;
-            movementRestSamples = 0;
+            movementQuietSamples = 0;
             Serial.println("[MPU] Ready for next movement");
         }
     }
@@ -901,8 +895,8 @@ void loop() {
             pollMpu6050();
             updateActivityDisplay();
 
-            if (completedSteps >= kRequiredSteps) {
-                Serial.println("[MPU] 5 walking-like steps verified");
+            if (completedMovements >= kRequiredMovements) {
+                Serial.println("[MPU] 5 movement gestures completed");
                 enterState(ROUTINE_COMPLETE);
             }
             break;
